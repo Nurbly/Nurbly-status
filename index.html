@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nurbly Status</title>
-<meta name="description" content="Live service status for Nurbly — app, API, git hosting.">
+<meta name="description" content="Live service status for Nurbly, covering the app, API, git hosting, storage and CAD processing.">
 <style>
   :root {
     --bg: #f4f5f7; --surface: #ffffff; --text: #111827; --muted: #4b5563;
@@ -56,7 +56,8 @@
   .chip.ok      { background: var(--ok-bg);   color: var(--ok); }
   .chip.warn    { background: var(--warn-bg); color: var(--warn); }
   .chip.err     { background: var(--err-bg);  color: var(--err); }
-  .chip.pending { background: var(--surface); color: var(--muted); border: 1px solid var(--border); }
+  .chip.pending,
+  .chip.off     { background: var(--surface); color: var(--muted); border: 1px solid var(--border); }
   h2 { font-size: 1.05rem; margin: 2rem 0 .75rem; }
   .incident {
     background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
@@ -103,34 +104,49 @@
 
 <script>
 // ── Components to probe ─────────────────────────────────────────────
-// Each health endpoint returns 200 "ok" with Access-Control-Allow-
-// Origin: * (backend routes patched 2026-07-15) so a cross-origin
+// Every address sends Access-Control-Allow-Origin: * so a cross-origin
 // browser fetch can read the status.  Without CORS a blocked fetch is
 // indistinguishable from "down".
 const COMPONENTS = [
-  { name: "Web app",           url: "https://nurbly.com/",                probe: "https://nurbly.com/" },
+  // These four prove that a process answers and nothing more.  Their
+  // body is a constant, because Docker restarts a container by it.
+  { name: "Web app",           url: "https://nurbly.com/" },
   { name: "API",               url: "https://nurbly.com/api/health" },
   { name: "Sign-in service",   url: "https://nurbly.com/api/auth/health" },
   { name: "Git hosting & LFS", url: "https://git.nurbly.com/health" },
-  // CLI + Companion are client apps with no server of their own; their
-  // user-facing surface is the release manifest that installs and
-  // `nrb update` read.  Those routes sit behind the API's CORS
-  // allowlist (no ACAO *), so these are opaque no-cors reachability
-  // checks: any HTTP response reads as up, only a network failure or
-  // timeout reads as down.  Adding ACAO * to the two manifest handlers
-  // (as /health does) would upgrade them to real status checks.
-  { name: "CLI releases",       url: "https://nurbly.com/api/v1/cli/manifest.json",       opaque: true },
-  { name: "Companion releases", url: "https://nurbly.com/api/v1/companion/manifest.json", opaque: true },
+  // These answer for what stands behind them, in one word (see WORDS).
+  // The API keeps each answer for a few seconds, so a crowd here costs
+  // it one check.
+  { name: "Database",          url: "https://nurbly.com/api/health/database", word: true },
+  { name: "File storage",      url: "https://nurbly.com/api/health/storage",  word: true },
+  { name: "CAD processing & background jobs", url: "https://nurbly.com/api/health/jobs", word: true },
+  { name: "Stress analysis (FEA)", url: "https://nurbly.com/api/health/fea",  word: true },
+  // The CLI and Companion have no server of their own.  What a user
+  // meets is the release manifest that installs and `nrb update` read.
+  { name: "CLI releases",       url: "https://nurbly.com/api/v1/cli/manifest.json" },
+  { name: "Companion releases", url: "https://nurbly.com/api/v1/companion/manifest.json" },
 ];
+// What a `word` check may answer.  Any other answer reads as down, so a
+// page served in its place by mistake cannot pass for "ok".
+const WORDS = {
+  ok:      { state: "ok" },
+  delayed: { state: "warn", label: "Delayed" },
+  off:     { state: "off",  label: "Not in use" },
+  down:    { state: "err" },
+};
 const SLOW_MS = 2000;   // 2xx slower than this renders as "Slow"
 const TIMEOUT_MS = 8000;
 const DEMO = new URLSearchParams(location.search).has("demo");
 
 async function probe(c) {
   if (DEMO) {
-    const fake = [["ok", 87], ["ok", 142], ["warn", 2450], ["err", null]];
-    const [state, ms] = fake[COMPONENTS.indexOf(c) % fake.length];
-    return { state, ms, detail: state === "err" ? "HTTP 502" : "" };
+    // One of each way a row can look, in the order of COMPONENTS.
+    return [
+      { state: "ok", ms: 87 }, { state: "ok", ms: 142 }, { state: "warn", ms: 2450 },
+      { state: "err", ms: 96, detail: "HTTP 502" }, { ...WORDS.ok, ms: 101 },
+      { ...WORDS.down, ms: 118 }, { ...WORDS.delayed, ms: 133 }, { ...WORDS.off, ms: 90 },
+      { state: "err", ms: 8000, detail: "timeout" }, { state: "err", ms: null, detail: "unreachable" },
+    ][COMPONENTS.indexOf(c)];
   }
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS);
@@ -140,13 +156,14 @@ async function probe(c) {
     const sep = c.url.includes("?") ? "&" : "?";
     const res = await fetch(c.url + sep + "t=" + Date.now(), {
       signal: ctl.signal, cache: "no-store", redirect: "follow",
-      // Opaque probes (see COMPONENTS) can't read the status code;
-      // the fetch resolving at all is the signal.
-      mode: c.opaque ? "no-cors" : "cors",
     });
+    const said = c.word ? (await res.text()).trim() : "";
     const ms = Math.round(performance.now() - t0);
-    if (!c.opaque && !res.ok) return { state: "err", ms, detail: "HTTP " + res.status };
-    return { state: ms > SLOW_MS ? "warn" : "ok", ms, detail: "" };
+    const word = Object.hasOwn(WORDS, said) ? WORDS[said] : null;
+    if (word && word.state !== "ok") return { ...word, ms };
+    if (!res.ok) return { state: "err", ms, detail: "HTTP " + res.status };
+    if (c.word && !word) return { state: "err", ms, detail: "unexpected answer" };
+    return { state: ms > SLOW_MS ? "warn" : "ok", ms };
   } catch (e) {
     const ms = Math.round(performance.now() - t0);
     if (e.name === "AbortError") return { state: "err", ms, detail: "timeout" };
@@ -157,6 +174,36 @@ async function probe(c) {
 }
 
 const LABEL = { ok: "Operational", warn: "Slow", err: "Down" };
+
+// The banner reads the checks and the incident feed together, so a posted
+// incident is never shown under "All systems operational".  Each side
+// draws it again when it has news.
+let lastResults = null;
+let incidentNow = null;   // null, "incident" or "maintenance"
+
+function drawBanner() {
+  if (!lastResults) return;
+  const has = (state) => lastResults.some((r) => r.state === state);
+  const [look, text] =
+    incidentNow === "maintenance" ? ["warn", "Maintenance in progress"] :
+    has("err")                    ? ["err",  "Service disruption"]      :
+    incidentNow === "incident"    ? ["warn", "Incident in progress"]    :
+    has("warn")                   ? ["warn", "Degraded performance"]    :
+                                    ["ok",   "All systems operational"];
+  const banner = document.getElementById("banner");
+  banner.className = "banner " + look;
+  banner.textContent = text;
+}
+
+// What the feed says is happening now.  Maintenance posted ahead of time
+// has a start still to come, so it waits for that.  An incident outranks
+// maintenance, since a fault during a deploy is not the deploy.
+function happeningNow(items) {
+  const now = items.filter((i) =>
+    i.status !== "resolved" && !(Date.parse(i.started) > Date.now()));
+  if (now.some((i) => i.status !== "maintenance")) return "incident";
+  return now.length ? "maintenance" : null;
+}
 
 async function runChecks() {
   const el = document.getElementById("components");
@@ -170,18 +217,12 @@ async function runChecks() {
   results.forEach((r, i) => {
     const chip = document.getElementById("chip-" + i);
     chip.className = "chip " + r.state;
-    chip.textContent = LABEL[r.state] + (r.detail ? " · " + r.detail : "");
+    chip.textContent = (r.label || LABEL[r.state]) + (r.detail ? " · " + r.detail : "");
     document.getElementById("lat-" + i).textContent = r.ms != null ? r.ms + " ms" : "";
   });
 
-  const banner = document.getElementById("banner");
-  const worst = results.some(r => r.state === "err") ? "err"
-              : results.some(r => r.state === "warn") ? "warn" : "ok";
-  banner.className = "banner " + worst;
-  banner.textContent =
-    worst === "ok"   ? "All systems operational" :
-    worst === "warn" ? "Degraded performance"    :
-                       "Service disruption";
+  lastResults = results;
+  drawBanner();
   document.getElementById("checked").textContent =
     "Last checked " + new Date().toLocaleTimeString();
 }
@@ -200,6 +241,8 @@ async function loadIncidents() {
     // incidents.json is flagged `"template": true` and skipped here.
     // To post an incident: copy the template, drop the flag, edit.
     if (Array.isArray(items)) items = items.filter((i) => !i.template);
+    incidentNow = Array.isArray(items) ? happeningNow(items) : null;
+    drawBanner();
     if (!Array.isArray(items) || items.length === 0) {
       el.innerHTML = '<p class="empty">No incidents reported.</p>';
       return;
